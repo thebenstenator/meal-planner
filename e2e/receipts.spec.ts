@@ -78,3 +78,73 @@ test('scan a receipt (stubbed), save the trip, and see it as spend', async ({ pa
   await page.goto('/spending');
   await expect(page.getByText('$12.34').first()).toBeVisible({ timeout: 15000 });
 });
+
+// Smarter receipt reading (ADR 0023): a produce code decodes itself, the
+// reader's plain-English reading matches an abbreviation, an unreadable line is
+// flagged first — and the shopper's fix is remembered for the next receipt.
+const ABBREVIATED_RECEIPT = {
+  receipt: {
+    store_name: 'Test Mart #42',
+    purchased_on: null,
+    total_cents: 1000,
+    line_items: [
+      { description: 'GV WHL MLK GAL', code: null, product: 'whole milk', package_size: '1 gal', confidence: 'high', quantity: 1, unit: null, total_price_cents: 348, unit_price_cents: null },
+      { description: 'BNNS', code: '4011', product: 'banana', package_size: null, confidence: 'high', quantity: 2.1, unit: 'lb', total_price_cents: 124, unit_price_cents: 59 },
+      { description: 'XQZ SHRP CHDR', code: null, product: null, package_size: null, confidence: 'low', quantity: 1, unit: null, total_price_cents: 528, unit_price_cents: null },
+    ],
+  },
+};
+
+test('reads receipt codes and abbreviations, and remembers a fix', async ({ page }) => {
+  test.slow();
+  await signUp(page, uniqueEmail('receiptsmart'));
+
+  await page.route('**/functions/v1/parse-receipt', async (route) => {
+    const headers = {
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': 'authorization, x-client-info, apikey, content-type',
+      'content-type': 'application/json',
+    };
+    if (route.request().method() === 'OPTIONS') {
+      await route.fulfill({ status: 200, headers, body: 'ok' });
+      return;
+    }
+    await route.fulfill({ status: 200, headers, body: JSON.stringify(ABBREVIATED_RECEIPT) });
+  });
+
+  async function scan() {
+    await page.goto('/receipts');
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByText('Choose photos').click(),
+    ]);
+    await chooser.setFiles({ name: 'receipt.png', mimeType: 'image/png', buffer: PNG_1X1 });
+    await page.getByRole('button', { name: 'Scan receipt' }).click();
+    await expect(page.getByText('XQZ SHRP CHDR')).toBeVisible({ timeout: 15000 });
+  }
+
+  await scan();
+  const rows = page.getByRole('listitem').filter({ has: page.getByPlaceholder('Match…') });
+  // The unreadable line is first, flagged; the others say how they matched.
+  await expect(rows.first()).toContainText('Needs a match');
+  await expect(rows.first()).toContainText('XQZ SHRP CHDR');
+  await expect(rows.filter({ hasText: 'BNNS' })).toContainText('Produce code');
+  await expect(rows.filter({ hasText: 'GV WHL MLK GAL' })).toContainText('AI read');
+  await expect(page.getByText('1 to check (listed first)')).toBeVisible();
+
+  // Fix it, save — saving is the confirmation.
+  const box = rows.first().getByPlaceholder('Match…');
+  await box.fill('cheddar cheese');
+  await page.getByRole('button', { name: /^cheddar cheese/ }).first().click();
+  await page.getByRole('button', { name: 'Save trip' }).click();
+  await expect(page.getByText(/Trip saved with 3 items/)).toBeVisible({ timeout: 15000 });
+
+  // Next time the same line matches itself.
+  await scan();
+  const again = page
+    .getByRole('listitem')
+    .filter({ has: page.getByPlaceholder('Match…') })
+    .filter({ hasText: 'XQZ SHRP CHDR' });
+  await expect(again).toContainText('Remembered');
+  await expect(again).toContainText('cheddar cheese');
+});

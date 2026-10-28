@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Loading } from '@/components/ui/loading';
 import { useEntitlement } from '@/features/billing/use-entitlement';
+import { CanonicalCombobox } from '@/features/ingredients/components/canonical-combobox';
 import { shouldTrackInPantry } from '@/features/pantry/track-decision';
 import {
   useAddCanonicalToPantry,
@@ -21,8 +22,10 @@ import {
   usePantryPrefs,
 } from '@/features/pantry/use-pantry';
 import { useListPricing } from '@/features/pricing/use-list-pricing';
+import { useStores } from '@/features/pricing/use-pricing';
 import type { ReceiptLineDraft } from '@/features/receipts/api';
 import { PhotoInput } from '@/features/receipts/components/photo-input';
+import { ReceiptLineReading } from '@/features/receipts/components/receipt-line-reading';
 import { centsToDollars, dollarsToCents } from '@/features/receipts/money';
 import { useSaveTrip, useScanReceipt } from '@/features/receipts/use-receipts';
 import { fileToImage, ImportError } from '@/features/recipes/import';
@@ -144,6 +147,7 @@ function FinishTripDialog({
   const pricing = useListPricing(items);
   const { isPremium, isLoading: entLoading } = useEntitlement();
   const { data: pantryPrefs } = usePantryPrefs();
+  const { data: stores } = useStores();
 
   const scan = useScanReceipt();
   const save = useSaveTrip();
@@ -174,10 +178,14 @@ function FinishTripDialog({
   const [images, setImages] = useState<Img[]>([]);
   const [recon, setRecon] = useState<Recon | null>(null);
   const [receiptLines, setReceiptLines] = useState<ReceiptLineDraft[]>([]);
+  const [receiptStore, setReceiptStore] = useState<string | null>(null);
   // Editable price per receipt line, keyed by its index in `receiptLines`. This
   // is the confirmation the shopper checks — seeded from the scanned prices, then
   // saved back onto the matched items so it sharpens future estimates.
   const [receiptPrices, setReceiptPrices] = useState<Record<number, string>>({});
+  // The shopper's own match for an off-list line, by line index. Remembered on
+  // save, so the same receipt line matches itself next time (ADR 0023).
+  const [picks, setPicks] = useState<Record<number, { id: string; name: string }>>({});
   const [receiptDate, setReceiptDate] = useState<string | null>(null);
   const [missedSel, setMissedSel] = useState<Record<string, boolean>>({});
   const [offListSel, setOffListSel] = useState<Record<number, boolean>>({});
@@ -201,12 +209,17 @@ function FinishTripDialog({
   async function onScan() {
     setError(null);
     try {
-      const { parsed, drafts } = await scan.mutateAsync(
-        images.map((i) => ({ media_type: i.media_type, data: i.data })),
-      );
+      const store = (stores ?? []).find((s) => s.id === pricing.storeId);
+      const { parsed, drafts } = await scan.mutateAsync({
+        images: images.map((i) => ({ media_type: i.media_type, data: i.data })),
+        // The store and what was on the list help decode abbreviations.
+        hints: { storeName: store?.name ?? null, expectedItems: items.map((i) => i.displayName) },
+      });
       const r = reconcileTrip(drafts, items);
       setReceiptLines(drafts);
+      setReceiptStore(parsed.storeName);
       setReceiptPrices(Object.fromEntries(drafts.map((d, i) => [i, centsToDollars(d.priceCents)])));
+      setPicks({});
       setRecon(r);
       setReceiptDate(parsed.purchasedOn);
       if (parsed.totalCents != null) setTotal(centsToDollars(parsed.totalCents));
@@ -216,8 +229,8 @@ function FinishTripDialog({
       setMissedSel(Object.fromEntries(r.missed.map(({ item }) => [item.id, true])));
       setOffListSel(
         Object.fromEntries(
-          r.offList.map((line, i) => [
-            i,
+          r.offList.map((line) => [
+            drafts.indexOf(line),
             shouldTrackInPantry(
               { canonicalId: line.canonicalId, category: null, displayName: line.raw },
               pantryPrefs ?? {},
@@ -247,23 +260,40 @@ function FinishTripDialog({
     }));
   }
 
+  /**
+   * A receipt line as it'll be saved: the shopper's pick, else what it matched,
+   * else the ingredient of the list item it was paired with — so a line matched
+   * to the list by name still records a price and is remembered.
+   */
+  function finalLine(i: number): ReceiptLineDraft {
+    const line = receiptLines[i] as ReceiptLineDraft;
+    const pick = picks[i];
+    const paired = recon
+      ? [...recon.confirmed, ...recon.missed].find((p) => p.line === line)?.item
+      : undefined;
+    const canonicalId = pick?.id ?? line.canonicalId ?? paired?.canonicalId ?? null;
+    return {
+      ...line,
+      canonicalId,
+      canonicalName: pick?.name ?? line.canonicalName ?? (paired?.canonicalId ? paired.displayName : null),
+      priceCents: dollarsToCents(receiptPrices[i] ?? '') ?? line.priceCents,
+      ...(pick ? { needsReview: false, matchSource: null } : {}),
+    };
+  }
+
   async function onLog() {
     if (totalCents == null) return;
     setBusy(true);
     setError(null);
     try {
-      // Fold the confirmed prices back onto the receipt lines before saving, so
-      // matched items record what the shopper actually confirmed paying.
-      const pricedReceiptLines = receiptLines.map((l, i) => ({
-        ...l,
-        priceCents: dollarsToCents(receiptPrices[i] ?? '') ?? l.priceCents,
-      }));
+      const lines = recon ? receiptLines.map((_, i) => finalLine(i)) : linesFromList();
       await save.mutateAsync({
         storeId: pricing.storeId,
         purchasedOn: receiptDate ?? todayISO(),
         totalCents,
         note: listName,
-        lines: recon ? pricedReceiptLines : linesFromList(),
+        lines,
+        receiptStore,
         // Everything this total pays for: what's ticked, plus what the receipt
         // caught you missing (ticked below). Linking them stops their estimates
         // counting again on top of the trip.
@@ -284,9 +314,11 @@ function FinishTripDialog({
           applyToPantry.mutate({ item, checked: true });
         }
         const adds = recon.offList
-          .map((line, i) => ({ line, i }))
-          .filter(({ line, i }) => offListSel[i] && line.canonicalId)
-          .map(({ line }) => ({
+          .map((line) => receiptLines.indexOf(line))
+          .filter((i) => offListSel[i])
+          .map((i) => lines[i] as ReceiptLineDraft)
+          .filter((line) => line.canonicalId)
+          .map((line) => ({
             canonicalId: line.canonicalId as string,
             quantity: line.quantity,
             unit: line.unit,
@@ -301,19 +333,27 @@ function FinishTripDialog({
     }
   }
 
+  const title =
+    step === 'logged' ? 'Trip logged' : step === 'review' ? 'Check the receipt' : 'Finish trip';
+
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4">
-      <div className="bg-background w-full max-w-md rounded-lg border shadow-lg">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="finish-trip-title"
+        className="bg-background w-full max-w-md rounded-lg border shadow-lg"
+      >
         <div className="flex items-center justify-between border-b px-5 py-3">
-          <h2 className="font-semibold">
-            {step === 'logged' ? 'Trip logged' : step === 'review' ? 'Check the receipt' : 'Finish trip'}
+          <h2 id="finish-trip-title" className="font-semibold">
+            {title}
           </h2>
           <Button variant="ghost" size="sm" onClick={onClose}>
             Close
           </Button>
         </div>
 
-        <div className="space-y-4 p-5">
+        <div className="space-y-5 p-5">
           {step === 'logged' ? (
             <LoggedStep
               stillChecked={stillChecked}
@@ -324,97 +364,130 @@ function FinishTripDialog({
               }}
               onKeep={onClose}
             />
-          ) : (
+          ) : step === 'entry' ? (
             <>
-              {step === 'entry' ? (
-                <p className="text-muted-foreground text-sm">
-                  {checked.length} item{checked.length === 1 ? '' : 's'} checked off
-                  {estimateCents > 0 && <> · est {formatCurrency(estimateCents)}</>}
-                </p>
-              ) : (
-                recon && <ReviewSummary recon={recon} />
-              )}
+              <p className="text-sm">
+                {checked.length} item{checked.length === 1 ? '' : 's'} checked off
+                {estimateCents > 0 && (
+                  <span className="text-muted-foreground">
+                    {' '}
+                    · about {formatCurrency(estimateCents)} at your prices
+                  </span>
+                )}
+              </p>
 
-              <label className="block space-y-1 text-sm">
-                <span className="font-medium">What did you spend?</span>
-                <div className="flex items-center gap-1">
-                  <span>$</span>
-                  <Input
-                    autoFocus
-                    inputMode="decimal"
-                    aria-label="Trip total"
-                    // Left blank on purpose: prefilling the estimate makes it far
-                    // too easy to log a guess as real spend, which is exactly the
-                    // number the budget is supposed to be honest about.
-                    placeholder={estimateCents > 0 ? centsToDollars(estimateCents) : '0.00'}
-                    value={total}
-                    onChange={(e) => setTotal(e.target.value)}
-                    className="h-9 w-28"
-                  />
-                  {estimateCents > 0 && (
-                    <span className="text-muted-foreground text-xs">
-                      est {formatCurrency(estimateCents)}
-                    </span>
-                  )}
-                </div>
-              </label>
-
-              {step === 'entry' && (
-                <PricePass
-                  items={checked}
-                  open={pricesOpen}
-                  onToggleOpen={() => setPricesOpen((v) => !v)}
-                  values={itemPrices}
-                  onChange={(id, v) => setItemPrices((prev) => ({ ...prev, [id]: v }))}
-                  hasStore={!!pricing.storeId}
+              {!entLoading && (
+                <ReceiptScan
+                  isPremium={isPremium}
+                  images={images}
+                  onAddFiles={addFiles}
+                  onRemove={(i) => setImages((prev) => prev.filter((_, j) => j !== i))}
+                  onScan={onScan}
+                  scanning={scan.isPending}
+                  error={error}
                 />
               )}
 
-              {step === 'review' && recon && (
+              {isPremium && (
+                <div className="text-muted-foreground flex items-center gap-3 text-xs">
+                  <span className="bg-border h-px flex-1" />
+                  or enter the total yourself
+                  <span className="bg-border h-px flex-1" />
+                </div>
+              )}
+
+              <TotalField value={total} onChange={setTotal} />
+
+              <PricePass
+                items={checked}
+                open={pricesOpen}
+                onToggleOpen={() => setPricesOpen((v) => !v)}
+                values={itemPrices}
+                onChange={(id, v) => setItemPrices((prev) => ({ ...prev, [id]: v }))}
+                hasStore={!!pricing.storeId}
+              />
+            </>
+          ) : (
+            recon && (
+              <>
+                <ReviewSummary
+                  recon={recon}
+                  store={receiptStore}
+                  date={receiptDate}
+                  lineCount={receiptLines.length}
+                />
+                <TotalField value={total} onChange={setTotal} />
                 <ReviewLists
                   recon={recon}
                   receiptLines={receiptLines}
+                  finalLine={finalLine}
                   prices={receiptPrices}
                   onPrice={(i, v) => setReceiptPrices((p) => ({ ...p, [i]: v }))}
+                  onPick={(i, id, name) => setPicks((p) => ({ ...p, [i]: { id, name } }))}
                   hasStore={!!pricing.storeId}
                   missedSel={missedSel}
                   onMissed={(id, v) => setMissedSel((p) => ({ ...p, [id]: v }))}
                   offListSel={offListSel}
                   onOffList={(i, v) => setOffListSel((p) => ({ ...p, [i]: v }))}
                 />
-              )}
+              </>
+            )
+          )}
 
-              {error && (
-                <p className="text-destructive text-sm">
-                  {error.message}
-                  {error.limitReached && ' — the free scan limit resets next month.'}
-                </p>
+          {step !== 'logged' && (
+            <div className="space-y-2 border-t pt-4">
+              {error && step === 'review' && (
+                <p className="text-destructive text-sm">{error.message}</p>
               )}
-
               <div className="flex flex-wrap items-center gap-2">
                 <Button onClick={onLog} disabled={totalCents == null || busy}>
                   {busy ? <Loading>Logging</Loading> : 'Log trip'}
                 </Button>
-                {step === 'entry' && !entLoading && (
-                  <ScanEntry
-                    isPremium={isPremium}
-                    images={images}
-                    scanning={scan.isPending}
-                    onAddFiles={addFiles}
-                    onScan={onScan}
-                  />
+                {step === 'review' ? (
+                  <Button variant="ghost" onClick={() => setStep('entry')} disabled={busy}>
+                    Rescan
+                  </Button>
+                ) : (
+                  <Button variant="ghost" onClick={onClose}>
+                    Cancel
+                  </Button>
                 )}
               </div>
               {totalCents == null && (
                 <p className="text-muted-foreground text-xs">
-                  Enter the total from your receipt to log this trip.
+                  {step === 'review'
+                    ? 'We couldn’t read the total — enter it to log this trip.'
+                    : 'Enter the total from your receipt to log this trip.'}
                 </p>
               )}
-            </>
+            </div>
           )}
         </div>
       </div>
     </div>
+  );
+}
+
+/** The amount actually paid — left blank on purpose (see below). */
+function TotalField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <label className="block space-y-1 text-sm">
+      <span className="font-medium">Receipt total</span>
+      <div className="flex items-center gap-1">
+        <span>$</span>
+        <Input
+          inputMode="decimal"
+          aria-label="Trip total"
+          // Left blank on purpose: prefilling the estimate makes it far too easy
+          // to log a guess as real spend, which is exactly the number the budget
+          // is supposed to be honest about.
+          placeholder="0.00"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          className="h-9 w-28"
+        />
+      </div>
+    </label>
   );
 }
 
@@ -435,14 +508,14 @@ function PricePass({
   hasStore: boolean;
 }) {
   return (
-    <div className="rounded border">
+    <div className="rounded-md border">
       <button
         type="button"
         onClick={onToggleOpen}
         aria-expanded={open}
         className="hover:bg-accent flex w-full items-center justify-between px-3 py-2 text-left text-sm"
       >
-        <span>Add prices (optional)</span>
+        <span>Add what each item cost (optional)</span>
         <span className="text-muted-foreground text-xs">{open ? 'hide' : 'show'}</span>
       </button>
       {open && (
@@ -471,67 +544,134 @@ function PricePass({
   );
 }
 
-function ScanEntry({
+/**
+ * Scanning the receipt — clearly labelled as that, with what it does, the
+ * photos taken so far, and one button to read them. Free users see what it
+ * would do instead.
+ */
+function ReceiptScan({
   isPremium,
   images,
-  scanning,
   onAddFiles,
+  onRemove,
   onScan,
+  scanning,
+  error,
 }: {
   isPremium: boolean;
   images: Img[];
-  scanning: boolean;
   onAddFiles: (files: FileList | null) => void;
+  onRemove: (i: number) => void;
   onScan: () => void;
+  scanning: boolean;
+  error: { message: string; limitReached: boolean } | null;
 }) {
-  if (!isPremium) {
-    return (
-      <span className="text-muted-foreground text-xs">
-        Scanning a receipt fills all of this in — it’s a premium feature.
-      </span>
-    );
-  }
-  if (images.length === 0) {
-    return (
-      <div className="flex items-center gap-2">
-        <PhotoInput
-          onAddFiles={onAddFiles}
-          capture
-          className="hover:bg-accent cursor-pointer rounded-md border px-3 py-2 text-sm"
-        >
-          📷 Take photo
-        </PhotoInput>
-        <PhotoInput
-          onAddFiles={onAddFiles}
-          className="hover:bg-accent cursor-pointer rounded-md border px-3 py-2 text-sm"
-        >
-          Choose photo
-        </PhotoInput>
-      </div>
-    );
-  }
+  const photoButton =
+    'hover:bg-accent inline-flex cursor-pointer items-center justify-center rounded-md border px-3 py-2 text-sm';
   return (
-    <Button variant="outline" onClick={onScan} disabled={scanning}>
-      {scanning ? <Loading>Reading</Loading> : `Read ${images.length} photo${images.length === 1 ? '' : 's'}`}
-    </Button>
+    <section className="space-y-3 rounded-lg border p-3" aria-labelledby="receipt-scan-title">
+      <div className="space-y-0.5">
+        <h3 id="receipt-scan-title" className="text-sm font-medium">
+          Scan your receipt
+        </h3>
+        <p className="text-muted-foreground text-xs">
+          {isPremium
+            ? 'We’ll read the total and every item, check them against this list, and update your prices. Long receipt? Take a photo of each part.'
+            : 'Scanning reads the total and every item for you — a premium feature. Enter the total below instead.'}
+        </p>
+      </div>
+
+      {isPremium && (
+        <>
+          {images.length > 0 && (
+            <ul className="grid grid-cols-4 gap-2">
+              {images.map((img, i) => (
+                <li key={i} className="relative">
+                  <img
+                    src={img.preview}
+                    alt={`Receipt photo ${i + 1}`}
+                    className="h-20 w-full rounded object-cover"
+                  />
+                  <button
+                    type="button"
+                    aria-label={`Remove receipt photo ${i + 1}`}
+                    className="bg-background absolute right-1 top-1 rounded-full border px-1.5 text-xs"
+                    onClick={() => onRemove(i)}
+                  >
+                    ✕
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {images.length < 6 && (
+            <div className="grid grid-cols-2 gap-2">
+              <PhotoInput onAddFiles={onAddFiles} capture className={photoButton}>
+                📷 {images.length === 0 ? 'Take photo' : 'Add a photo'}
+              </PhotoInput>
+              <PhotoInput onAddFiles={onAddFiles} className={photoButton}>
+                Upload photo
+              </PhotoInput>
+            </div>
+          )}
+          {images.length > 0 && (
+            <Button className="w-full" onClick={onScan} disabled={scanning}>
+              {scanning ? (
+                <Loading>Reading receipt</Loading>
+              ) : (
+                `Read receipt (${images.length} photo${images.length === 1 ? '' : 's'})`
+              )}
+            </Button>
+          )}
+
+          {error && (
+            <p className="text-destructive text-sm">
+              {error.limitReached ? 'You’ve used this month’s receipt scans.' : error.message}
+            </p>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 
-function ReviewSummary({ recon }: { recon: Recon }) {
+function ReviewSummary({
+  recon,
+  store,
+  date,
+  lineCount,
+}: {
+  recon: Recon;
+  store: string | null;
+  date: string | null;
+  lineCount: number;
+}) {
+  const where = [store, date ? format(new Date(`${date}T00:00:00`), 'MMM d') : null]
+    .filter(Boolean)
+    .join(' · ');
   return (
-    <p className="text-muted-foreground text-sm">
-      {recon.confirmed.length} matched what you checked off
-      {recon.missed.length > 0 && <> · {recon.missed.length} you missed</>}
-      {recon.offList.length > 0 && <> · {recon.offList.length} not on the list</>}
-    </p>
+    <div className="space-y-1 text-sm">
+      <p>
+        {lineCount} item{lineCount === 1 ? '' : 's'} on the receipt
+        {where && <span className="text-muted-foreground"> · {where}</span>}
+      </p>
+      <p className="text-muted-foreground text-xs">
+        {recon.confirmed.length} matched your list
+        {recon.missed.length > 0 && <> · {recon.missed.length} you didn’t tick off</>}
+        {recon.offList.length > 0 && <> · {recon.offList.length} not on the list</>}
+      </p>
+    </div>
   );
 }
 
 function ReviewLists({
   recon,
   receiptLines,
+  finalLine,
   prices,
   onPrice,
+  onPick,
   hasStore,
   missedSel,
   onMissed,
@@ -540,8 +680,10 @@ function ReviewLists({
 }: {
   recon: Recon;
   receiptLines: ReceiptLineDraft[];
+  finalLine: (index: number) => ReceiptLineDraft;
   prices: Record<number, string>;
   onPrice: (index: number, value: string) => void;
+  onPick: (index: number, id: string, name: string) => void;
   hasStore: boolean;
   missedSel: Record<string, boolean>;
   onMissed: (id: string, value: boolean) => void;
@@ -550,86 +692,121 @@ function ReviewLists({
 }) {
   // Everything the receipt matched to your list — bought and ticked, or bought
   // and missed — is a thing you paid for; let the shopper confirm each price.
+  const missedIds = new Set(recon.missed.map(({ item }) => item.id));
   const bought = [...recon.confirmed, ...recon.missed];
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-5">
       {bought.length > 0 && (
-        <section className="space-y-1">
-          <h3 className="text-sm font-medium">Prices for what you bought</h3>
-          <p className="text-muted-foreground text-xs">
-            {hasStore
-              ? 'Confirm what each cost — these update your store prices.'
-              : 'Confirm what each cost. Set a default store to also save these as price history.'}
-          </p>
-          {bought.map(({ line, item }) => {
-            const idx = receiptLines.indexOf(line);
-            return (
-              <div key={item.id} className="flex items-center gap-2 text-sm">
-                <span className="min-w-0 flex-1 truncate">{item.displayName}</span>
-                <span className="text-muted-foreground">$</span>
-                <Input
-                  inputMode="decimal"
-                  aria-label={`Price paid for ${item.displayName}`}
-                  value={prices[idx] ?? ''}
-                  onChange={(e) => onPrice(idx, e.target.value)}
-                  className="h-8 w-20"
-                />
-              </div>
-            );
-          })}
-        </section>
-      )}
-
-      {recon.missed.length > 0 && (
-        <section className="space-y-1">
-          <h3 className="text-sm font-medium">On the receipt, not checked off</h3>
-          <p className="text-muted-foreground text-xs">Tick these off too?</p>
-          {recon.missed.map(({ item }) => (
-            <label key={item.id} className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={!!missedSel[item.id]}
-                onChange={(e) => onMissed(item.id, e.target.checked)}
-              />
-              <span className="min-w-0 flex-1 truncate">{item.displayName}</span>
-            </label>
-          ))}
+        <section className="space-y-2">
+          <div>
+            <h3 className="text-sm font-medium">On your list</h3>
+            <p className="text-muted-foreground text-xs">
+              {hasStore
+                ? 'Check what each cost — these update your store prices.'
+                : 'Check what each cost. Set a default store to also save these as price history.'}
+            </p>
+          </div>
+          <ul className="divide-y rounded-md border">
+            {bought.map(({ line, item }) => {
+              const idx = receiptLines.indexOf(line);
+              const missed = missedIds.has(item.id);
+              return (
+                <li key={item.id} className="flex items-center gap-2 px-3 py-2 text-sm">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate">{item.displayName}</div>
+                    <div className="text-muted-foreground truncate font-mono text-[11px]">
+                      {line.raw}
+                    </div>
+                    {missed && (
+                      <label className="mt-1 flex items-center gap-1.5 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={!!missedSel[item.id]}
+                          onChange={(e) => onMissed(item.id, e.target.checked)}
+                        />
+                        Not ticked off — tick it off now
+                      </label>
+                    )}
+                  </div>
+                  <span className="text-muted-foreground">$</span>
+                  <Input
+                    inputMode="decimal"
+                    aria-label={`Price paid for ${item.displayName}`}
+                    value={prices[idx] ?? ''}
+                    onChange={(e) => onPrice(idx, e.target.value)}
+                    className="h-8 w-20"
+                  />
+                </li>
+              );
+            })}
+          </ul>
         </section>
       )}
 
       {recon.offList.length > 0 && (
-        <section className="space-y-1">
-          <h3 className="text-sm font-medium">Not on your list</h3>
-          <p className="text-muted-foreground text-xs">Add these to your pantry?</p>
-          {recon.offList.map((line, i) => (
-            <label
-              key={`${line.raw}-${i}`}
-              className="flex items-center gap-2 text-sm"
-              // Nothing to add without a canonical ingredient — the line still
-              // counts toward the trip total, it just can't be stocked.
-              title={line.canonicalId ? undefined : 'Not a recognised ingredient'}
-            >
-              <input
-                type="checkbox"
-                disabled={!line.canonicalId}
-                checked={!!offListSel[i] && !!line.canonicalId}
-                onChange={(e) => onOffList(i, e.target.checked)}
-              />
-              <span className="min-w-0 flex-1 truncate">{line.raw}</span>
-              {!line.canonicalId && (
-                <span className="text-muted-foreground text-xs">not recognised</span>
-              )}
-            </label>
-          ))}
+        <section className="space-y-2">
+          <div>
+            <h3 className="text-sm font-medium">Not on your list</h3>
+            <p className="text-muted-foreground text-xs">
+              Fix any that are wrong — we’ll remember it for next time. Tick to add to your pantry.
+            </p>
+          </div>
+          <ul className="divide-y rounded-md border">
+            {recon.offList.map((line) => {
+              const idx = receiptLines.indexOf(line);
+              const shown = finalLine(idx);
+              return (
+                <li key={idx} className="space-y-2 px-3 py-2">
+                  <ReceiptLineReading line={shown} />
+                  <div className="flex items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <CanonicalCombobox
+                        value={{ id: shown.canonicalId, name: shown.canonicalName }}
+                        // Seed with a reading, never the raw code — an empty box shows
+                        // its prompt.
+                        seedName={line.product ?? undefined}
+                        onSelect={(id, name) => {
+                          if (id && name) onPick(idx, id, name);
+                        }}
+                        placeholder="What was it?"
+                      />
+                    </div>
+                    <span className="text-muted-foreground text-sm">$</span>
+                    <Input
+                      inputMode="decimal"
+                      aria-label={`Price paid for ${line.raw}`}
+                      value={prices[idx] ?? ''}
+                      onChange={(e) => onPrice(idx, e.target.value)}
+                      className="h-9 w-20"
+                    />
+                  </div>
+                  <label
+                    className="flex items-center gap-1.5 text-xs"
+                    // Nothing to stock without an ingredient — the line still
+                    // counts toward the trip total.
+                    title={shown.canonicalId ? undefined : 'Match it to an ingredient first'}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={!shown.canonicalId}
+                      checked={!!offListSel[idx] && !!shown.canonicalId}
+                      onChange={(e) => onOffList(idx, e.target.checked)}
+                    />
+                    Add to pantry
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
         </section>
       )}
 
       {recon.unreceipted.length > 0 && (
         <section className="space-y-1">
-          <h3 className="text-sm font-medium">Checked off, but not on the receipt</h3>
+          <h3 className="text-sm font-medium">Ticked off, but not on the receipt</h3>
           <p className="text-muted-foreground text-xs">
-            Left as-is — you may have a second receipt, or ticked one by mistake.
+            Left as they are — you may have a second receipt, or ticked one by mistake.
           </p>
           <p className="text-sm">{recon.unreceipted.map((i) => i.displayName).join(', ')}</p>
         </section>

@@ -10,6 +10,7 @@ import { CanonicalCombobox } from '@/features/ingredients/components/canonical-c
 import { usePricingSettings, useStores } from '@/features/pricing/use-pricing';
 import type { ReceiptLineDraft } from '@/features/receipts/api';
 import { PhotoInput } from '@/features/receipts/components/photo-input';
+import { ReceiptLineReading } from '@/features/receipts/components/receipt-line-reading';
 import { centsToDollars, dollarsToCents } from '@/features/receipts/money';
 import {
   useDeleteTrip,
@@ -62,9 +63,12 @@ function ReceiptsPage() {
     setError(null);
     setSaved(null);
     try {
-      const { parsed, drafts } = await scan.mutateAsync(
-        images.map(({ media_type, data }) => ({ media_type, data })),
-      );
+      // The default store's name helps decode its abbreviations.
+      const defaultStore = (stores ?? []).find((s) => s.id === settings?.defaultStoreId);
+      const { parsed, drafts } = await scan.mutateAsync({
+        hints: { storeName: defaultStore?.name ?? null },
+        images: images.map(({ media_type, data }) => ({ media_type, data })),
+      });
       setLines(drafts);
       setScannedStore(parsed.storeName);
       setPurchasedOn(parsed.purchasedOn ?? todayISO());
@@ -97,6 +101,7 @@ function ReceiptsPage() {
       totalCents,
       note: null,
       lines: lines ?? [],
+      receiptStore: scannedStore,
     });
     setSaved((lines ?? []).length);
     reset();
@@ -256,6 +261,11 @@ function ReviewStep({
   saving: boolean;
   onCancel: () => void;
 }) {
+  // Lines that need a look first, keeping each line's own index for edits.
+  const order = lines
+    .map((_, i) => i)
+    .sort((a, b) => Number(!!lines[b]?.needsReview) - Number(!!lines[a]?.needsReview) || a - b);
+  const toCheck = lines.filter((l) => l.needsReview).length;
   return (
     <div className="space-y-4 rounded-lg border p-4">
       {scannedStore && (
@@ -297,49 +307,50 @@ function ReviewStep({
       </div>
 
       <p className="text-muted-foreground text-xs">
-        {lines.length} item{lines.length === 1 ? '' : 's'} · {matchedCount} matched.
+        {lines.length} item{lines.length === 1 ? '' : 's'} · {matchedCount} matched
+        {toCheck > 0 && ` · ${toCheck} to check (listed first)`}. Fix any that are wrong — we’ll
+        remember your answer for this store’s receipts.
         {storeId
-          ? ' Matched items with a price update your store prices; highlighted (unmatched) ones still count toward the total but won’t update prices.'
-          : ' Highlighted items are unmatched — pick a store and match them to also update prices.'}
+          ? ' Matched items with a price update your store prices.'
+          : ' Pick a store to also update its prices.'}
       </p>
 
       <ul className="space-y-2">
-        {lines.map((line, i) => {
-          const needsMatch = !line.canonicalId;
+        {order.map((i) => {
+          const line = lines[i] as ReceiptLineDraft;
           return (
           <li
             key={i}
             className={
-              needsMatch
-                ? 'space-y-1 rounded border border-amber-400 bg-amber-50 p-2 dark:border-amber-700 dark:bg-amber-950'
-                : 'space-y-1 rounded border p-2'
+              line.needsReview
+                ? 'space-y-1.5 rounded border border-amber-400 bg-amber-50 p-2 dark:border-amber-700 dark:bg-amber-950'
+                : 'space-y-1.5 rounded border p-2'
             }
           >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-muted-foreground truncate text-xs">{line.raw}</span>
-              <div className="flex shrink-0 items-center gap-2">
-                {needsMatch ? (
-                  <span className="rounded-full bg-amber-200 px-2 py-0.5 text-[10px] font-medium text-amber-900 dark:bg-amber-900 dark:text-amber-100">
-                    no price match
-                  </span>
-                ) : (
-                  <span className="text-[10px] font-medium text-emerald-700">✓ {line.canonicalName}</span>
-                )}
-                <button
-                  type="button"
-                  aria-label={`Remove ${line.raw}`}
-                  className="text-muted-foreground text-xs"
-                  onClick={() => onRemoveLine(i)}
-                >
-                  ✕
-                </button>
-              </div>
+            <div className="flex items-start justify-between gap-2">
+              <ReceiptLineReading line={line} />
+              <button
+                type="button"
+                aria-label={`Remove ${line.raw}`}
+                className="text-muted-foreground shrink-0 text-xs"
+                onClick={() => onRemoveLine(i)}
+              >
+                ✕
+              </button>
             </div>
             <div className="grid grid-cols-[1fr_3.5rem_3.5rem_4.5rem] gap-1">
               <CanonicalCombobox
                 value={{ id: line.canonicalId, name: line.canonicalName }}
                 seedName={line.parsedName}
-                onSelect={(id, name) => updateLine(i, { canonicalId: id, canonicalName: name })}
+                onSelect={(id, name) =>
+                  // The shopper's own pick: trusted, and remembered on save.
+                  updateLine(i, {
+                    canonicalId: id,
+                    canonicalName: name,
+                    needsReview: false,
+                    matchSource: null,
+                  })
+                }
                 placeholder="Match…"
               />
               <Input

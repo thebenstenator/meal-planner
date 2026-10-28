@@ -776,6 +776,45 @@ export type Database = {
           },
         ]
       }
+      receipt_line_alias: {
+        Row: {
+          canonical_ingredient_id: string
+          household_id: string
+          line_key: string
+          store_key: string
+          updated_at: string
+        }
+        Insert: {
+          canonical_ingredient_id: string
+          household_id: string
+          line_key: string
+          store_key?: string
+          updated_at?: string
+        }
+        Update: {
+          canonical_ingredient_id?: string
+          household_id?: string
+          line_key?: string
+          store_key?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "receipt_line_alias_canonical_ingredient_id_fkey"
+            columns: ["canonical_ingredient_id"]
+            isOneToOne: false
+            referencedRelation: "canonical_ingredient"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "receipt_line_alias_household_id_fkey"
+            columns: ["household_id"]
+            isOneToOne: false
+            referencedRelation: "household"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       recipe: {
         Row: {
           cook_minutes: number | null

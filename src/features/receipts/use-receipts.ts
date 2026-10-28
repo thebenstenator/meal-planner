@@ -11,6 +11,7 @@ import {
   toReceiptDrafts,
   type ParsedReceipt,
   type ReceiptLineDraft,
+  type ReceiptHints,
   type SaveTripInput,
 } from '@/features/receipts/api';
 
@@ -22,10 +23,14 @@ export interface ScanResult {
 /** Scan receipt photos → parsed receipt + matched, reviewable line drafts. */
 export function useScanReceipt() {
   const { householdId } = useHousehold();
-  return useMutation<ScanResult, Error, { media_type: string; data: string }[]>({
-    mutationFn: async (images) => {
+  return useMutation<
+    ScanResult,
+    Error,
+    { images: { media_type: string; data: string }[]; hints?: ReceiptHints }
+  >({
+    mutationFn: async ({ images, hints }) => {
       const id = householdId as string;
-      const parsed = await parseReceiptImages(id, images);
+      const parsed = await parseReceiptImages(id, images, hints);
       const drafts = await toReceiptDrafts(id, parsed);
       return { parsed, drafts };
     },
