@@ -33,9 +33,29 @@ const EMPTY_ROW: RecipeIngredientDraft = {
   section: null,
 };
 
-export function IngredientEditor({ householdId, value, onChange, showPaste = true }: Props) {
+export function IngredientEditor({
+  householdId,
+  value,
+  onChange,
+  showPaste = true,
+}: Props) {
   const [block, setBlock] = useState('');
   const [parsing, setParsing] = useState(false);
+  const listRef = useRef<HTMLUListElement>(null);
+  // A row just added by hand: once it renders, focus its text field and bring
+  // it into view, so you can type straight away instead of scrolling to it.
+  const [focusRow, setFocusRow] = useState<number | null>(null);
+  useEffect(() => {
+    if (focusRow === null) return;
+    const input = listRef.current?.querySelector<HTMLInputElement>(
+      `[data-row-text="${focusRow}"]`,
+    );
+    if (input) {
+      input.focus();
+      input.scrollIntoView?.({ block: 'nearest' });
+    }
+    setFocusRow(null);
+  }, [focusRow, value]);
 
   function update(index: number, patch: Partial<RecipeIngredientDraft>) {
     onChange(value.map((row, i) => (i === index ? { ...row, ...patch } : row)));
@@ -63,11 +83,20 @@ export function IngredientEditor({ householdId, value, onChange, showPaste = tru
     const section = name.trim() || null;
     onChange(value.map((row, i) => (indexes.includes(i) ? { ...row, section } : row)));
   }
+  /** Insert a blank row at `at` and focus it. */
+  function insertRow(at: number, section: string | null) {
+    const next = [...value];
+    next.splice(at, 0, { ...EMPTY_ROW, section });
+    onChange(next);
+    setFocusRow(at);
+  }
+  /** Add a blank row at the end of the list; it continues the last row's section. */
+  function addRowAtEnd() {
+    insertRow(value.length, value[value.length - 1]?.section ?? null);
+  }
   /** Add a blank row at the end of a section. */
   function addRowAfter(index: number, section: string | null) {
-    const next = [...value];
-    next.splice(index + 1, 0, { ...EMPTY_ROW, section });
-    onChange(next);
+    insertRow(index + 1, section);
   }
   /** Move a row to the end of another section (or the unsectioned top). */
   function moveToSection(index: number, section: string | null) {
@@ -86,6 +115,7 @@ export function IngredientEditor({ householdId, value, onChange, showPaste = tru
     let name = 'New section';
     for (let n = 2; sectionNames.includes(name); n++) name = `New section ${n}`;
     onChange([...value, { ...EMPTY_ROW, section: name }]);
+    setFocusRow(value.length);
   }
 
   async function parseBlock() {
@@ -111,10 +141,16 @@ export function IngredientEditor({ householdId, value, onChange, showPaste = tru
             id="paste-block"
             value={block}
             onChange={(e) => setBlock(e.target.value)}
-            placeholder={'2 cups flour\n1 (8 oz) package cream cheese, softened\n3 large eggs'}
+            placeholder={
+              '2 cups flour\n1 (8 oz) package cream cheese, softened\n3 large eggs'
+            }
             rows={4}
           />
-          <Button type="button" onClick={parseBlock} disabled={parsing || block.trim().length === 0}>
+          <Button
+            type="button"
+            onClick={parseBlock}
+            disabled={parsing || block.trim().length === 0}
+          >
             {parsing ? <Loading>Adding</Loading> : 'Add rows'}
           </Button>
         </div>
@@ -124,25 +160,17 @@ export function IngredientEditor({ householdId, value, onChange, showPaste = tru
         <span className="text-sm font-medium">
           Ingredients ({value.length})
           {reviewCount > 0 && (
-            <span className="text-muted-foreground font-normal"> · {reviewCount} to review</span>
+            <span className="text-muted-foreground font-normal">
+              {' '}
+              · {reviewCount} to review
+            </span>
           )}
         </span>
         <div className="flex items-center gap-2">
           <Button type="button" variant="ghost" size="sm" onClick={addSection}>
             Add section
           </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            // A new row continues whatever section the list ends in.
-            onClick={() =>
-              onChange([
-                ...value,
-                { ...EMPTY_ROW, section: value[value.length - 1]?.section ?? null },
-              ])
-            }
-          >
+          <Button type="button" variant="outline" size="sm" onClick={addRowAtEnd}>
             Add row
           </Button>
         </div>
@@ -150,11 +178,13 @@ export function IngredientEditor({ householdId, value, onChange, showPaste = tru
 
       {value.length === 0 && (
         <p className="text-muted-foreground text-sm">
-          {showPaste ? 'Paste a block above, or add rows one at a time.' : 'Add rows one at a time.'}
+          {showPaste
+            ? 'Paste a block above, or add rows one at a time.'
+            : 'Add rows one at a time.'}
         </p>
       )}
 
-      <ul className="space-y-3">
+      <ul ref={listRef} className="space-y-3">
         {value.map((row, i) => (
           <Fragment key={i}>
             {sectioned && groupStarts.has(i) && (
@@ -175,6 +205,9 @@ export function IngredientEditor({ householdId, value, onChange, showPaste = tru
               <div className="flex items-center gap-2">
                 <RawTextInput
                   label={`Ingredient ${i + 1} text`}
+                  rowIndex={i}
+                  // Enter starts the next ingredient right below this one.
+                  onEnter={() => insertRow(i + 1, row.section?.trim() || null)}
                   value={row.rawText}
                   onChange={(text) => update(i, { rawText: text })}
                   // Edit the line, and the amount/unit follow it: "½ cup" → "¼ cup"
@@ -182,7 +215,11 @@ export function IngredientEditor({ householdId, value, onChange, showPaste = tru
                   // it never clobbers a quantity you set by hand.
                   onReparse={(text) => {
                     const p = parse(text);
-                    update(i, { quantity: p.quantity, unit: p.unit, parsedName: p.name || null });
+                    update(i, {
+                      quantity: p.quantity,
+                      unit: p.unit,
+                      parsedName: p.name || null,
+                    });
                   }}
                 />
                 <Button type="button" variant="ghost" size="sm" onClick={() => remove(i)}>
@@ -195,7 +232,11 @@ export function IngredientEditor({ householdId, value, onChange, showPaste = tru
                   value={{ id: row.canonicalId, name: row.canonicalName }}
                   seedName={row.parsedName}
                   onSelect={(id, name) =>
-                    update(i, { canonicalId: id, canonicalName: name, needsReview: id === null })
+                    update(i, {
+                      canonicalId: id,
+                      canonicalName: name,
+                      needsReview: id === null,
+                    })
                   }
                   placeholder="Match to ingredient…"
                 />
@@ -264,6 +305,20 @@ export function IngredientEditor({ householdId, value, onChange, showPaste = tru
           </Fragment>
         ))}
       </ul>
+
+      {/* A second add button under the list, so a long recipe doesn't mean
+          scrolling back up for every row. Skipped when the last section already
+          ends in its own "+ row in …" button. */}
+      {value.length > 0 && !(sectioned && value[value.length - 1]?.section?.trim()) && (
+        <Button type="button" variant="outline" className="w-full" onClick={addRowAtEnd}>
+          + Add another ingredient
+        </Button>
+      )}
+      {value.length > 0 && (
+        <p className="text-muted-foreground text-xs">
+          Tip: press Enter in an ingredient's text to add the next one below it.
+        </p>
+      )}
     </div>
   );
 }
@@ -310,14 +365,18 @@ function SectionNameInput({
  */
 function RawTextInput({
   label,
+  rowIndex,
   value,
   onChange,
   onReparse,
+  onEnter,
 }: {
   label: string;
+  rowIndex: number;
   value: string;
   onChange: (text: string) => void;
   onReparse: (text: string) => void;
+  onEnter: () => void;
 }) {
   // The text as it was when the field gained focus, to detect a real edit.
   const focusValue = useRef<string | null>(null);
@@ -333,6 +392,14 @@ function RawTextInput({
         if (focusValue.current !== null && focusValue.current !== value) onReparse(value);
         focusValue.current = null;
       }}
+      onKeyDown={(e) => {
+        // Enter adds the next row instead of submitting the whole recipe form.
+        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+          e.preventDefault();
+          onEnter();
+        }
+      }}
+      data-row-text={rowIndex}
       placeholder="e.g. 8 oz cream cheese"
       className="flex-1"
     />

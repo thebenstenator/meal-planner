@@ -5,6 +5,18 @@ All notable changes to this project are documented here. One entry per slice
 
 ## [Unreleased]
 
+### Recipe editor: faster ingredient entry
+
+- **An add button under the ingredient list.** "+ Add another ingredient" sits
+  below the last row, so a long recipe no longer means scrolling back up to the
+  top "Add row" button for every ingredient.
+- **New rows are focused for you.** Any way you add a row (top button, bottom
+  button, "+ row in …", or a new section) puts the cursor in its text field and
+  scrolls it into view.
+- **Enter adds the next ingredient.** Pressing Enter in an ingredient's text
+  starts a new row right below it, in the same section. Before, Enter submitted
+  the whole recipe form.
+
 ### Recipe editor: fractions + amount inference
 
 - **The quantity field takes fractions and decimals now.** "1/2", "1 1/2", "½",
